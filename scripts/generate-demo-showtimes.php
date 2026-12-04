@@ -14,7 +14,7 @@ use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 
-$options = getopt('', ['from:', 'to:', 'per-movie:', 'apply', 'verify']);
+$options = getopt('', ['from:', 'to:', 'per-movie:', 'total-per-day:', 'apply', 'verify']);
 $timezone = 'Asia/Ho_Chi_Minh';
 $fromInput = $options['from'] ?? now($timezone)->toDateString();
 $toInput = $options['to'] ?? '';
@@ -27,8 +27,14 @@ foreach ([$fromInput, $toInput] as $date) {
 $from = CarbonImmutable::parse($fromInput, $timezone)->startOfDay();
 $to = CarbonImmutable::parse($toInput, $timezone)->startOfDay();
 $target = filter_var($options['per-movie'] ?? 5, FILTER_VALIDATE_INT);
-if (!$target || $target < 1 || $target > 8 || $to < $from || $from->diffInDays($to) > 62) {
-    throw new InvalidArgumentException('Invalid date range or daily count (1–8).');
+$totalTarget = isset($options['total-per-day']) ? filter_var($options['total-per-day'], FILTER_VALIDATE_INT) : null;
+if ($totalTarget !== null) {
+    $target = null;
+}
+if (($totalTarget === null && (!$target || $target < 1 || $target > 8))
+    || ($totalTarget !== null && ($totalTarget < 1 || $totalTarget > 128))
+    || $to < $from || $from->diffInDays($to) > 62) {
+    throw new InvalidArgumentException('Invalid date range or daily count.');
 }
 $movies = Movie::where('status', 'SHOWING')->orderByDesc('duration')->orderBy('movie_id')->get();
 $rooms = Room::with(['seats', 'cinema'])->where('is_active', true)
@@ -55,16 +61,21 @@ $readExisting = function () use ($from, $to, $rooms) {
         ])->orderBy('start_time')->get();
 };
 
-$plan = function () use ($from, $to, $target, $rooms, $movies, $timezone, $readExisting) {
+$plan = function () use ($from, $to, $target, $totalTarget, $rooms, $movies, $timezone, $readExisting) {
     $busy = [];
     $counts = [];
+    $totalCounts = [];
     $cinemaCounts = [];
+    $balancedMovies = $movies->sortBy('duration')->values();
     foreach ($readExisting() as $showtime) {
         $start = $showtime->start_time->getTimestamp();
         $busy[$showtime->room_id][] = [$start, $start + max(1, $showtime->movie->duration ?? 240) * 60];
         if ($showtime->is_active) {
             $day = $showtime->start_time->copy()->setTimezone($timezone)->toDateString();
             $counts[$day][$showtime->movie_id] = ($counts[$day][$showtime->movie_id] ?? 0) + 1;
+            if ($movies->contains('movie_id', $showtime->movie_id)) {
+                $totalCounts[$day] = ($totalCounts[$day] ?? 0) + 1;
+            }
             $cinema = $rooms[$showtime->room_id]->cinema_id;
             $cinemaCounts[$day][$showtime->movie_id][$cinema] = ($cinemaCounts[$day][$showtime->movie_id][$cinema] ?? 0) + 1;
         }
@@ -73,6 +84,71 @@ $plan = function () use ($from, $to, $target, $rooms, $movies, $timezone, $readE
     $daily = [];
     for ($day = $from; $day <= $to; $day = $day->addDay()) {
         $date = $day->toDateString();
+        if ($totalTarget !== null) {
+            if (($totalCounts[$date] ?? 0) > $totalTarget) {
+                throw new RuntimeException("$date: existing showtime count exceeds total target; nothing will be deleted.");
+            }
+            $newForDay = 0;
+            $maxPerMovie = (int) ceil($totalTarget / $movies->count());
+            while (($totalCounts[$date] ?? 0) < $totalTarget) {
+                $rotation = ($from->diffInDays($day) * 2 + $newForDay) % $balancedMovies->count();
+                $orderedMovies = $balancedMovies->slice($rotation)->concat($balancedMovies->take($rotation));
+                $movie = null;
+                $lowestCount = PHP_INT_MAX;
+                foreach ($orderedMovies as $candidateMovie) {
+                    $movieCount = $counts[$date][$candidateMovie->movie_id] ?? 0;
+                    $movieLimit = $candidateMovie->duration >= 180
+                        ? (int) floor($totalTarget / $movies->count())
+                        : $maxPerMovie;
+                    if ($movieCount < $movieLimit && $movieCount < $lowestCount) {
+                        $movie = $candidateMovie;
+                        $lowestCount = $movieCount;
+                    }
+                }
+                if (!$movie) {
+                    throw new RuntimeException("Not enough movie distribution capacity on $date.");
+                }
+                // Spread the target start times from 08:00 to 16:00 so later long films
+                // still have room to finish before midnight after conflict resolution.
+                $preferred = $day->addMinutes(480 + (int) round(480 * $newForDay / max(1, $totalTarget - 1)))->timestamp;
+                $best = null;
+                foreach ($rooms as $room) {
+                    $candidate = $preferred;
+                    $occupied = $busy[$room->room_id] ?? [];
+                    usort($occupied, fn ($a, $b) => $a[0] <=> $b[0]);
+                    foreach ($occupied as [$start, $end]) {
+                        if ($candidate + $movie->duration * 60 + 900 <= $start) {
+                            break;
+                        }
+                        if ($candidate < $end + 900 && $candidate + $movie->duration * 60 + 900 > $start) {
+                            $candidate = (int) (ceil(($end + 900) / 300) * 300);
+                        }
+                    }
+                    if ($candidate + $movie->duration * 60 > $day->addDay()->timestamp) {
+                        continue;
+                    }
+                    $score = [$candidate, $cinemaCounts[$date][$movie->movie_id][$room->cinema_id] ?? 0,
+                        count($occupied), $room->room_id];
+                    if ($best === null || $score < $best['score']) {
+                        $best = ['score' => $score, 'room' => $room, 'start' => $candidate];
+                    }
+                }
+                if (!$best) {
+                    throw new RuntimeException("Not enough room capacity on $date for {$movie->title}.");
+                }
+                $room = $best['room'];
+                $busy[$room->room_id][] = [$best['start'], $best['start'] + $movie->duration * 60];
+                $counts[$date][$movie->movie_id] = ($counts[$date][$movie->movie_id] ?? 0) + 1;
+                $totalCounts[$date] = ($totalCounts[$date] ?? 0) + 1;
+                $cinemaCounts[$date][$movie->movie_id][$room->cinema_id] = ($cinemaCounts[$date][$movie->movie_id][$room->cinema_id] ?? 0) + 1;
+                $rows[] = ['showtime_id' => (string) Str::uuid(), 'movie_id' => $movie->movie_id,
+                    'room_id' => $room->room_id, 'format' => '2D', 'is_active' => true,
+                    'start_time' => CarbonImmutable::createFromTimestampUTC($best['start'])->toDateTimeString()];
+                $daily[$date] = ($daily[$date] ?? 0) + 1;
+                $newForDay++;
+            }
+            continue;
+        }
         foreach ($movies as $movie) {
             if (($counts[$date][$movie->movie_id] ?? 0) > $target) {
                 throw new RuntimeException("$date: existing count exceeds target for {$movie->title}; nothing will be deleted.");
@@ -133,6 +209,7 @@ if (array_key_exists('verify', $options)) {
     $existing = $readExisting();
     $occupancy = [];
     $groups = [];
+    $dailyTotals = [];
     $ids = [];
     foreach ($existing as $showtime) {
         $date = $showtime->start_time->copy()->setTimezone($timezone)->toDateString();
@@ -140,6 +217,7 @@ if (array_key_exists('verify', $options)) {
             $showtime->start_time->timestamp + ($showtime->movie->duration ?? 240) * 60];
         if ($date >= $fromInput && $date <= $toInput && $showtime->is_active && $movies->contains('movie_id', $showtime->movie_id)) {
             $groups[$date][$showtime->movie_id] = ($groups[$date][$showtime->movie_id] ?? 0) + 1;
+            $dailyTotals[$date] = ($dailyTotals[$date] ?? 0) + 1;
             $ids[] = $showtime->showtime_id;
         }
     }
@@ -152,9 +230,15 @@ if (array_key_exists('verify', $options)) {
         }
     }
     for ($day = $from; $day <= $to; $day = $day->addDay()) {
-        foreach ($movies as $movie) {
-            if (($groups[$day->toDateString()][$movie->movie_id] ?? 0) !== $target) {
-                throw new RuntimeException('Daily movie count mismatch: '.$day->toDateString().' '.$movie->title);
+        if ($totalTarget !== null) {
+            if (($dailyTotals[$day->toDateString()] ?? 0) !== $totalTarget) {
+                throw new RuntimeException('Daily total count mismatch: '.$day->toDateString());
+            }
+        } else {
+            foreach ($movies as $movie) {
+                if (($groups[$day->toDateString()][$movie->movie_id] ?? 0) !== $target) {
+                    throw new RuntimeException('Daily movie count mismatch: '.$day->toDateString().' '.$movie->title);
+                }
             }
         }
     }
@@ -170,9 +254,9 @@ if (array_key_exists('verify', $options)) {
             throw new RuntimeException('Incomplete seat/price/ticket inventory: '.$showtime->showtime_id);
         }
     }
-    echo json_encode(['verified' => true, 'movies' => $movies->count(), 'days' => count($groups),
+    echo json_encode(['verified' => true, 'movies' => $movies->count(), 'days' => count($dailyTotals),
         'showtimes' => count($ids), 'seats' => $inventory->sum('total'), 'ticket_assignments' => $assignments->sum('total'),
-        'room_conflicts' => 0, 'per_movie_per_day' => $target], JSON_PRETTY_PRINT)."\n";
+        'room_conflicts' => 0, 'per_movie_per_day' => $target, 'total_per_day' => $totalTarget], JSON_PRETTY_PRINT)."\n";
     exit;
 }
 
@@ -180,7 +264,7 @@ if (array_key_exists('verify', $options)) {
 echo json_encode(['mode' => array_key_exists('apply', $options) ? 'apply' : 'dry-run',
     'from' => $fromInput, 'through' => $toInput, 'timezone' => $timezone, 'showing_movies' => $movies->count(),
     'rooms_with_seats' => $rooms->count(), 'per_movie_per_day' => $target,
-    'new_showtimes' => count($rows), 'daily_new_showtimes' => $daily], JSON_PRETTY_PRINT)."\n";
+    'total_per_day' => $totalTarget, 'new_showtimes' => count($rows), 'daily_new_showtimes' => $daily], JSON_PRETTY_PRINT)."\n";
 if (!array_key_exists('apply', $options) || !$rows) {
     exit;
 }
